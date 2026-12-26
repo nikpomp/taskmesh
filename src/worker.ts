@@ -8,6 +8,8 @@ export interface WorkerOptions {
   concurrency?: number;
   pollIntervalMs?: number;
   workerId?: string;
+  /** How long a worker may hold a job without a heartbeat before others can reclaim it. */
+  leaseMs?: number;
 }
 
 export class Worker {
@@ -18,6 +20,7 @@ export class Worker {
   private handlers: Map<string, JobHandler> = new Map();
   private isRunning: boolean = false;
   private activeJobsCount: number = 0;
+  private leaseMs: number;
   private pollTimer?: NodeJS.Timeout;
 
   constructor(options: WorkerOptions = {}) {
@@ -25,6 +28,7 @@ export class Worker {
     this.concurrency = options.concurrency || 5;
     this.pollIntervalMs = options.pollIntervalMs || 1000;
     this.workerId = options.workerId || `worker-${Math.random().toString(36).substring(2, 9)}`;
+    this.leaseMs = options.leaseMs ?? 30000;
   }
 
   register(jobName: string, handler: JobHandler) {
@@ -54,15 +58,21 @@ export class Worker {
     if (!this.isRunning) return;
 
     try {
+      await this.reclaimExpiredJobs();
       while (this.activeJobsCount < this.concurrency && this.isRunning) {
         const job = await this.fetchNextJob();
         if (!job) break; // No jobs available right now
 
         // Process job asynchronously in worker pool slot
         this.activeJobsCount++;
-        this.processJob(job).finally(() => {
-          this.activeJobsCount--;
-        });
+        this.processJob(job)
+          .catch((err) => {
+            // The job keeps its lease and is reclaimed once that expires.
+            console.error(`[Worker ${this.workerId}] Could not record result of job ${job.id}:`, err);
+          })
+          .finally(() => {
+            this.activeJobsCount--;
+          });
       }
     } catch (err) {
       console.error(`[Worker ${this.workerId}] Error during polling:`, err);
@@ -71,6 +81,43 @@ export class Worker {
     if (this.isRunning) {
       this.pollTimer = setTimeout(() => this.poll(), this.pollIntervalMs);
     }
+  }
+
+  /**
+   * Recover jobs whose worker died: an active job with no heartbeat inside the
+   * lease goes back to the queue, or to the dead-letter state if it has no
+   * attempts left.
+   */
+  private async reclaimExpiredJobs(): Promise<void> {
+    const { rows } = await pool.query(
+      `UPDATE taskmesh_jobs
+       SET status = CASE WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'pending' END::job_status,
+           error_message = 'Lease expired: worker ' || COALESCE(locked_by, 'unknown') || ' stopped responding',
+           run_at = NOW(), locked_at = NULL, locked_by = NULL, updated_at = NOW()
+       WHERE id IN (
+         SELECT id FROM taskmesh_jobs
+         WHERE queue_name = $1 AND status = 'active'
+           AND locked_at < NOW() - INTERVAL '1 millisecond' * $2
+         FOR UPDATE SKIP LOCKED
+       )
+       RETURNING id, status;`,
+      [this.queueName, this.leaseMs]
+    );
+    for (const row of rows) {
+      console.warn(`[Worker ${this.workerId}] Reclaimed job ${row.id} -> ${row.status}`);
+    }
+  }
+
+  private startHeartbeat(job: Job): NodeJS.Timeout {
+    return setInterval(() => {
+      pool
+        .query(
+          `UPDATE taskmesh_jobs SET locked_at = NOW()
+           WHERE id = $1 AND locked_by = $2 AND attempts = $3 AND status = 'active'`,
+          [job.id, this.workerId, job.attempts]
+        )
+        .catch((err) => console.error(`[Worker ${this.workerId}] Heartbeat failed for ${job.id}:`, err));
+    }, Math.max(10, Math.floor(this.leaseMs / 3)));
   }
 
   private async fetchNextJob(): Promise<Job | null> {
@@ -82,10 +129,8 @@ export class Worker {
       const selectQuery = `
         SELECT * FROM taskmesh_jobs
         WHERE queue_name = $1
-          AND (
-            status = 'pending' 
-            OR (status = 'delayed' AND run_at <= NOW())
-          )
+          AND status IN ('pending', 'delayed')
+          AND run_at <= NOW()
         ORDER BY priority DESC, run_at ASC
         LIMIT 1
         FOR UPDATE SKIP LOCKED;
@@ -127,21 +172,33 @@ export class Worker {
       return;
     }
 
+    const heartbeat = this.startHeartbeat(job);
     try {
-      const result = await handler(job);
+      let result: any;
+      try {
+        result = await handler(job);
+      } catch (err: any) {
+        await this.handleJobFailure(job, err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
       await this.handleJobSuccess(job, result);
-    } catch (err: any) {
-      await this.handleJobFailure(job, err);
+    } finally {
+      clearInterval(heartbeat);
     }
+  }
+
+  private logLostLease(job: Job) {
+    console.warn(`[Worker ${this.workerId}] Lost the lease on job ${job.id}; result discarded.`);
   }
 
   private async handleJobSuccess(job: Job, result: any) {
     const query = `
       UPDATE taskmesh_jobs
       SET status = 'completed', result = $1, locked_at = NULL, locked_by = NULL, updated_at = NOW()
-      WHERE id = $2;
+      WHERE id = $2 AND locked_by = $3 AND attempts = $4 AND status = 'active';
     `;
-    await pool.query(query, [JSON.stringify(result || {}), job.id]);
+    const { rowCount } = await pool.query(query, [JSON.stringify(result ?? {}), job.id, this.workerId, job.attempts]);
+    if (!rowCount) return this.logLostLease(job);
     console.log(`[Worker ${this.workerId}] Job ${job.id} (${job.name}) COMPLETED successfully.`);
   }
 
@@ -159,9 +216,10 @@ export class Worker {
             locked_at = NULL, 
             locked_by = NULL, 
             updated_at = NOW()
-        WHERE id = $3;
+        WHERE id = $3 AND locked_by = $4 AND attempts = $5 AND status = 'active';
       `;
-      await pool.query(query, [delaySeconds, error.message, job.id]);
+      const { rowCount } = await pool.query(query, [delaySeconds, error.message, job.id, this.workerId, job.attempts]);
+      if (!rowCount) return this.logLostLease(job);
       console.log(`[Worker ${this.workerId}] Job ${job.id} scheduled for retry in ${delaySeconds}s (Attempt ${job.attempts}/${job.max_attempts})`);
     } else {
       // Move to Dead-Letter Queue (DLQ)
@@ -172,9 +230,10 @@ export class Worker {
             locked_at = NULL, 
             locked_by = NULL, 
             updated_at = NOW()
-        WHERE id = $2;
+        WHERE id = $2 AND locked_by = $3 AND attempts = $4 AND status = 'active';
       `;
-      await pool.query(query, [error.message, job.id]);
+      const { rowCount } = await pool.query(query, [error.message, job.id, this.workerId, job.attempts]);
+      if (!rowCount) return this.logLostLease(job);
       console.error(`[Worker ${this.workerId}] Job ${job.id} (${job.name}) moved to DEAD-LETTER QUEUE after ${job.attempts} attempts.`);
     }
   }

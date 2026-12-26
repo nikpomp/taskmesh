@@ -28,3 +28,8 @@ WHERE status IN ('pending', 'delayed');
 
 CREATE INDEX IF NOT EXISTS idx_taskmesh_jobs_status 
 ON taskmesh_jobs (status);
+
+-- Lets workers find jobs whose lease has expired
+CREATE INDEX IF NOT EXISTS idx_taskmesh_jobs_lease
+ON taskmesh_jobs (queue_name, locked_at)
+WHERE status = 'active';
